@@ -352,6 +352,24 @@ input.cell.money.derived { color: var(--accent); cursor: default; }
 .bc-figs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: var(--r); background: var(--bg); }
 .bc-line { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 13px; color: var(--muted); }
 .bc-line b { color: var(--ink); font-weight: 600; }
+.bc-sheet { border: 1px solid var(--line); border-radius: var(--r); background: var(--bg); padding: 10px 12px; display: grid; gap: 8px; font-size: 13px; }
+.bc-sheet .bs-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.bc-sheet .bs-head b { font-size: 14px; }
+.bc-sheet .bs-st { color: var(--muted); }
+.bc-sheet .bs-st.hot { color: var(--p1); }
+.bc-sheet .bs-acts { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.bc-sheet .bs-acts .linkbtn, .bc-sheet .bs-acts a { font-size: 13px; }
+.bc-sheet .bs-form { display: grid; gap: 8px; }
+.bc-sheet .bs-form .row { display: flex; flex-wrap: wrap; gap: 8px; }
+.bc-sheet ol { margin: 0; padding-left: 18px; color: var(--muted); display: grid; gap: 2px; }
+.bc-sheet .bs-x { display: grid; gap: 2px; }
+.bc-sheet .bs-x > summary { cursor: pointer; padding: 2px 0; }
+.bc-sheet .bs-x[open] > summary { margin-bottom: 4px; }
+.bc-sheet .bs-xi { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 3px 0; border-top: 1px dashed var(--line); }
+.bc-sheet .bs-xi .nm { flex: 1 1 220px; min-width: 0; }
+.bc-sheet .bs-xi .km { color: var(--muted); }
+.bc-sheet .bs-xi .money { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+.bs-err { color: var(--p1); }
 .bc-line .hot { color: var(--p1); font-weight: 600; }
 .sw.avail { width: 2px; border-radius: 0; background: var(--warn); }
 .rc-bar .rc-mark.avail { background: var(--warn); }
@@ -581,11 +599,114 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
   const varCls = (v) => !v || v.d === 0 ? "" : v.d > 0 ? "neg" : "pos";
   const planMeta = () => roomById.get(WHOLE) || {};
   function planNumbers() {
-    const m = planMeta(), total = hasNum(m.planTotal) ? Number(m.planTotal) : null, bufPct = hasNum(m.planBuffer) ? Number(m.planBuffer) : DEFAULT_BUFFER;
+    const m = planMeta(), sd = sheet.data, total = sd && sd.total != null ? sd.total : hasNum(m.planTotal) ? Number(m.planTotal) : null, bufPct = sd && sd.buffer != null ? Math.min(50, Math.max(0, sd.buffer)) : hasNum(m.planBuffer) ? Number(m.planBuffer) : DEFAULT_BUFFER;
     const buffer = total != null ? r2(total * bufPct / 100) : 0;
     return { total, bufPct, buffer, avail: total != null ? r2(total - buffer) : null };
   }
-  const subsTotal = () => subs.filter((s) => s.status === "eligible" || s.status === "applied").reduce((a, s) => a + subExp(s), 0) + subs.reduce((a, s) => a + num(s.received), 0);
+
+  // ---------- budget sheet: a Google Sheet, published as CSV, sets planned prices ----------
+  const sheet = { url: "", data: null, err: "", at: 0, loading: false, extras: [], premie: 0, matched: 0, edit: false, formErr: "" };
+  const normT = (s) => String(s == null ? "" : s).toLowerCase().replace(/\s+/g, " ").trim();
+  function sheetCsvUrl(raw) {
+    let u; try { u = new URL(String(raw || "").trim()); } catch (e) { return null; }
+    if (u.protocol !== "https:" || u.hostname !== "docs.google.com" || !/^\/spreadsheets\/d\/e\/[\w-]+\/pub(html)?$/.test(u.pathname)) return null;
+    const gid = u.searchParams.get("gid") || (u.hash.match(/gid=(\d+)/) || [])[1];
+    u.pathname = u.pathname.replace(/\/pubhtml$/, "/pub"); u.hash = "";
+    const q = new URLSearchParams(); if (gid) { q.set("gid", gid); q.set("single", "true"); } q.set("output", "csv");
+    u.search = q.toString(); return u.toString();
+  }
+  const sheetEditUrl = (raw) => { try { const u = new URL(String(raw || "").trim()); return u.protocol === "https:" && u.hostname === "docs.google.com" && u.pathname.startsWith("/spreadsheets/") ? u.toString() : ""; } catch (e) { return ""; } };
+  function parseCSV(text) {
+    const rows = []; let row = [], f = "", q = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+      else if (c === '"') q = true;
+      else if (c === ",") { row.push(f); f = ""; }
+      else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(f); rows.push(row); row = []; f = ""; }
+      else f += c;
+    }
+    if (f !== "" || row.length) { row.push(f); rows.push(row); }
+    return rows;
+  }
+  // amounts as Google shows them: "€ 1.234,56", "€1,234.56", "1234", "-50", "6%"
+  function sheetNum(raw) {
+    let x = String(raw == null ? "" : raw).replace(/[−–]/g, "-").replace(/[^\d,.\-]/g, "");
+    if (!/\d/.test(x)) return null;
+    const neg = /^-|-$/.test(x); x = x.replace(/-/g, "");
+    const lc = x.lastIndexOf(","), ld = x.lastIndexOf(".");
+    if (lc >= 0 && ld >= 0) x = lc > ld ? x.replace(/\./g, "").replace(",", ".") : x.replace(/,/g, "");
+    else if (lc >= 0) x = /^\d{1,3}(,\d{3})+$/.test(x) ? x.replace(/,/g, "") : x.replace(/,/g, ".");
+    else if (ld >= 0 && /^\d{1,3}(\.\d{3})+$/.test(x)) x = x.replace(/\./g, "");
+    const n = Number(x); return isFinite(n) ? (neg ? -n : n) : null;
+  }
+  function readSheet(rows) {
+    const out = { total: null, buffer: null, lines: [] };
+    const hi = rows.findIndex((r) => r.some((c) => normT(c) === "post"));
+    if (hi < 0) throw new Error("geen kolom “Post” gevonden. Is dit het tabblad Budget?");
+    for (const r of rows.slice(0, hi)) {
+      const lab = normT(r[0]), cell = r.slice(1).find((c) => sheetNum(c) != null); if (cell == null) continue;
+      const v = sheetNum(cell);
+      if (lab.startsWith("totaal budget")) out.total = v;
+      else if (lab.startsWith("buffer")) out.buffer = !String(cell).includes("%") && v > 0 && v < 1 ? r2(v * 100) : v;
+    }
+    const H = rows[hi].map(normT), col = (...keys) => { for (const k of keys) { const i = H.findIndex((h) => h.startsWith(k)); if (i >= 0) return i; } return -1; };
+    const cP = H.indexOf("post"), cK = col("kamer"), cB = col("bedrag incl", "bedrag"), cPr = col("premie"), cN = col("notitie", "opmerking");
+    if (cB < 0) throw new Error("geen kolom “Bedrag incl. btw” gevonden");
+    for (const r of rows.slice(hi + 1)) {
+      const post = String(r[cP] || "").trim(); if (!post) continue;
+      if (/^totaal/i.test(post)) break;
+      out.lines.push({ post, kamer: cK >= 0 ? String(r[cK] || "").trim() : "", amount: sheetNum(r[cB]), premie: cPr >= 0 ? sheetNum(r[cPr]) : null, notes: cN >= 0 ? String(r[cN] || "").trim() : "" });
+    }
+    return out;
+  }
+  function sheetRoom(k) {
+    const n = normT(k); if (!n || n === normT(WHOLE_LABEL) || ["hele huis", "heel huis", "whole house", "huis"].includes(n)) return WHOLE;
+    const r = sortedRooms().find((x) => normT(x.name) === n); return r ? r.id : WHOLE;
+  }
+  // a job named like a sheet line takes the line's amount as its planned price, unless a quote is chosen
+  function applySheet() {
+    for (const t of tasks) { if ("_estS" in t) { if (t.estCost === t._estS) t.estCost = t._est0; delete t._estS; delete t._est0; } delete t._sheet; }
+    sheet.extras = []; sheet.premie = 0; sheet.matched = 0;
+    const d = sheet.data; if (!d) return;
+    const used = new Set();
+    for (const L of d.lines) {
+      sheet.premie = r2(sheet.premie + num(L.premie));
+      const cands = tasks.filter((t) => !used.has(t.id) && normT(t.title) === normT(L.post));
+      const t = cands.length > 1 && L.kamer ? (cands.find((c) => normT(roomName(roomIdOf(c))) === normT(L.kamer)) || cands[0]) : cands[0];
+      if (t) {
+        used.add(t.id); sheet.matched++; t._sheet = L;
+        if (L.amount != null && !estDerived(t)) { t._est0 = t.estCost ?? null; t._estS = L.amount; t.estCost = L.amount; }
+      } else if (L.amount != null) sheet.extras.push({ ...L, roomId: sheetRoom(L.kamer) });
+    }
+  }
+  const sheetEst = (t) => !!t._sheet && t._sheet.amount != null && !estDerived(t);
+  const extrasSum = () => sumBy(sheet.extras, (x) => num(x.amount));
+  const extrasIn = (id) => sumBy(sheet.extras.filter((x) => x.roomId === id), (x) => num(x.amount));
+  async function loadSheet() {
+    const url = planMeta().sheetCsv || "";
+    if (url !== sheet.url) { sheet.url = url; sheet.data = null; sheet.err = ""; sheet.at = 0; }
+    if (!url || sheet.loading) return;
+    sheet.loading = true;
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(res.status === 404 ? "de link werkt niet (meer). Publiceer de sheet opnieuw" : "Google antwoordde met fout " + res.status);
+      const text = await res.text();
+      if (/^\s*</.test(text)) throw new Error("de link geeft een webpagina terug in plaats van CSV");
+      const d = readSheet(parseCSV(text));
+      if (url === sheet.url) { sheet.data = d; sheet.err = ""; }
+    } catch (e) { if (url === sheet.url) sheet.err = (e && e.message) || "onbekende fout"; }
+    sheet.loading = false; sheet.at = Date.now();
+    render();
+  }
+  // in render: fetch when the link changed or the copy is more than 5 minutes old
+  function maybeSheet() {
+    const url = planMeta().sheetCsv || "";
+    if (url !== sheet.url || (url && !sheet.loading && Date.now() - sheet.at > 300000)) loadSheet();
+  }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && sheet.url && Date.now() - sheet.at > 60000) loadSheet(); });
+  setInterval(() => { if (document.visibilityState === "visible" && sheet.url) loadSheet(); }, 300000);
+  const subsTotal = () => subs.filter((s) => s.status === "eligible" || s.status === "applied").reduce((a, s) => a + subExp(s), 0) + subs.reduce((a, s) => a + num(s.received), 0) + num(sheet.premie);
   // the local copy is updated straight away, so a click right after typing never works from stale numbers
   function writeQuotes(t, quotes) {
     const fields = { quotes }, c = quotes.find((q) => q.chosen);
@@ -842,8 +963,8 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     </tr>`;
   }
   function moneyInput(t, f, label, ro) {
-    const der = f === "estCost" ? estDerived(t) : f === "actualCost" ? actDerived(t) : false;
-    const why = f === "estCost" ? "Komt uit de gekozen offerte. Open de klus om het te wijzigen." : "Totaal van de betalingen. Open de klus om ze te wijzigen.";
+    const der = f === "estCost" ? estDerived(t) || sheetEst(t) : f === "actualCost" ? actDerived(t) : false;
+    const why = f === "estCost" ? (estDerived(t) ? "Komt uit de gekozen offerte. Open de klus om het te wijzigen." : "Komt uit de budget-sheet. Pas het bedrag daar aan.") : "Totaal van de betalingen. Open de klus om ze te wijzigen.";
     return `<input class="cell money${der ? " derived" : ""}" data-f="${f}" inputmode="decimal" value="${amtIn(t[f])}" placeholder="—" aria-label="${label}"${der ? ` readonly title="${why}"` : ""}${ro}>`;
   }
   function doneCard(t) {
@@ -957,15 +1078,15 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     const overdue = openAdmin.filter((t) => t.due && t.due < today()).length;
     const urgentHouse = openHouse.filter((t) => (t.priority || 3) === 1).length;
     const roomCount = new Set(openHouse.map(roomIdOf).filter(Boolean)).size;
-    const expAll = sumBy(tasks, expectedOf), spent = sum(tasks, "actualCost"), pn = planNumbers();
-    const expd = subs.filter((s) => s.status === "eligible" || s.status === "applied").reduce((a, s) => a + subExp(s), 0);
+    const expAll = sumBy(tasks, expectedOf) + extrasSum(), spent = sum(tasks, "actualCost"), pn = planNumbers();
+    const expd = subs.filter((s) => s.status === "eligible" || s.status === "applied").reduce((a, s) => a + subExp(s), 0) + num(sheet.premie);
     const rec = subs.reduce((a, s) => a + (Number(s.received) || 0), 0);
     const toCheck = subs.filter((s) => !s.status || s.status === "check").length;
     const hrs = tasks.filter((t) => t.doneBy === "Kilian (personal)").reduce((s, t) => s + (Number(t.hours) || 0), 0);
     $("#stats").innerHTML = `
       <div class="stat"><div class="k">Te doen in huis</div><div class="v">${openHouse.length}</div><div class="s">${roomCount} kamer${roomCount === 1 ? "" : "s"}${urgentHouse ? ` · <span class="hot">${urgentHouse} dringend</span>` : ""}</div></div>
       <div class="stat"><div class="k">Papierwerk open</div><div class="v">${openAdmin.length}</div><div class="s">${urgentAdmin ? `<span class="hot">${urgentAdmin} dringend</span>` : "Niets dringend"}${overdue ? ` · <span class="hot">${overdue} te laat</span>` : ""}</div></div>
-      <div class="stat"><div class="k">Verwachte kost</div><div class="v num">${eur(expAll)}</div><div class="s">${pn.total != null ? `van <b>${eur(pn.total)}</b> budget${expAll > pn.total ? ` · <span class="hot">${eur(expAll - pn.total)} te veel</span>` : ""}` : `<button class="linkbtn" type="button" data-gotab="budget">Budget instellen</button>`} · <b>${eur(spent)}</b> uitgegeven</div></div>
+      <div class="stat"><div class="k">Verwachte kost</div><div class="v num">${eur(expAll)}</div><div class="s">${pn.total != null ? `${expd + rec > 0 ? `netto <b>${eur(expAll - expd - rec)}</b> na premies, ` : ""}van <b>${eur(pn.total)}</b> budget${expAll - expd - rec > pn.total ? ` · <span class="hot">${eur(expAll - expd - rec - pn.total)} te veel</span>` : ""}` : `<button class="linkbtn" type="button" data-gotab="budget">Budget instellen</button>`} · <b>${eur(spent)}</b> uitgegeven</div></div>
       <div class="stat"><div class="k">Premies</div><div class="v num">${eur(expd + rec)}</div><div class="s"><b>${eur(rec)}</b> ontvangen${toCheck ? ` · ${toCheck} na te kijken` : ""}</div></div>
       <div class="stat"><div class="k">Uren van Kilian zelf</div><div class="v num">${hrs.toLocaleString("nl-BE")} u</div><div class="s">privéwerk, buiten zijn firma</div></div>`;
     $("#n-house").textContent = openHouse.length; $("#n-admin").textContent = openAdmin.length; $("#n-subs").textContent = subs.length; $("#n-done").textContent = tasks.filter(isDone).length;
@@ -975,6 +1096,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
   function render() {
     if (editing) { pendingRender = true; return; }
     pendingRender = false;
+    applySheet(); maybeSheet();
     renderStats(); renderRoomRow(); renderRoomCard(); renderBudgetCard(); refreshToolSelect(); fillQuickRoom(); renderHead(); migrateLegacyRooms();
     const grid = $("#grid"); grid.className = "grid " + st.tab;
     const body = $("#gbody"), cards = $("#cards"), foot = $("#gfoot"), ncol = COLS[st.tab].length;
@@ -1062,8 +1184,9 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     if (none.length) rows.push({ id: "__none", name: "Nog geen kamer", jobs: none });
     rows.push({ id: "__admin", name: "Papierwerk & kosten", jobs: tasks.filter((t) => kindOf(t) === "admin") });
     return rows.map((r) => {
-      const budget = hasNum(r.budget) ? Number(r.budget) : null, expected = sumBy(r.jobs, expectedOf);
-      return { ...r, budget, planned: sumBy(r.jobs, plannedOf), spent: sumBy(r.jobs, spentOf), expected, diff: budget == null ? null : r2(budget - expected), open: r.jobs.filter((t) => !isDone(t)).length, done: r.jobs.filter(isDone).length };
+      const ex = r.room ? sheet.extras.filter((x) => x.roomId === r.id) : [], xs = sumBy(ex, (x) => num(x.amount));
+      const budget = hasNum(r.budget) ? Number(r.budget) : null, expected = sumBy(r.jobs, expectedOf) + xs;
+      return { ...r, sheetN: ex.length, budget, planned: sumBy(r.jobs, plannedOf) + xs, spent: sumBy(r.jobs, spentOf), expected, diff: budget == null ? null : r2(budget - expected), open: r.jobs.filter((t) => !isDone(t)).length, done: r.jobs.filter(isDone).length };
     });
   }
   function sortBudget(rows) {
@@ -1079,7 +1202,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     return `<tr data-bid="${esc(r.id)}">
       <td class="idx">${i}</td>
       <td class="pad strong">${esc(r.name)}</td>
-      <td class="pad">${r.open} open${r.done ? ` · ${r.done} gedaan` : ""}</td>
+      <td class="pad">${r.open} open${r.done ? ` · ${r.done} gedaan` : ""}${r.sheetN ? ` · ${r.sheetN} sheet-regel${r.sheetN === 1 ? "" : "s"}` : ""}</td>
       <td class="r">${bcell}</td>
       <td class="r pad mono">${eur(r.planned)}</td>
       <td class="r pad mono">${eur(r.spent)}</td>
@@ -1091,7 +1214,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
   function budgetCardRow(r) {
     return `<div class="card nochk" ${budgetLink(r)} role="button" tabindex="0" aria-label="${esc(r.name)}: openen">
       <div class="t">${esc(r.name)}</div>
-      <div class="meta"><span>${r.open} open${r.done ? ` · ${r.done} gedaan` : ""}</span>
+      <div class="meta"><span>${r.open} open${r.done ? ` · ${r.done} gedaan` : ""}${r.sheetN ? ` · ${r.sheetN} sheet-regel${r.sheetN === 1 ? "" : "s"}` : ""}</span>
         <span class="money">Verwacht ${eur(r.expected)}${r.budget != null ? ` van ${eur(r.budget)}` : ""}</span>
         ${r.diff != null ? `<span class="chip ${r.diff < 0 ? "block" : "clear"}">${fmtDiff(r.diff)}</span>` : ""}
         ${r.spent ? `<span class="money">${eur(r.spent)} uitgegeven</span>` : ""}</div>
@@ -1106,6 +1229,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
       card.dataset.built = "1";
       card.innerHTML = `
         <div class="rc-head"><h2>Budget voor de werken</h2></div>
+        <div class="bc-sheet" id="bcSheet"></div>
         <div class="bc-inputs">
           <div class="f"><label for="bTotal">Totaal budget (€)</label><input id="bTotal" inputmode="decimal" placeholder="bv. 60.000"></div>
           <div class="f"><label for="bBuf">Buffer voor verrassingen (%)</label><input id="bBuf" inputmode="decimal" placeholder="${DEFAULT_BUFFER}"></div>
@@ -1117,14 +1241,16 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
         <div class="bc-line" id="bcAlloc"></div>
         <p class="hint" style="margin:0">Verwacht eindbedrag = wat afgewerkte klussen echt kostten, plus de geplande prijs van open klussen (of wat al betaald is, als dat meer is). De buffer blijft apart: “op schema” betekent dat alles past zonder eraan te komen.</p>`;
     }
-    for (const [sel, val] of [["#bTotal", amtIn(m.planTotal)], ["#bBuf", numIn(hasNum(m.planBuffer) ? m.planBuffer : DEFAULT_BUFFER)]]) { const el = $(sel); el.disabled = !canWrite; if (document.activeElement !== el) el.value = val; }
-    const expected = sumBy(tasks, expectedOf), spent = sumBy(tasks, spentOf), planned = sumBy(tasks, plannedOf), sub = subsTotal(), net = expected - sub;
+    const sd = sheet.data;
+    for (const [sel, val, fromS] of [["#bTotal", amtIn(pn.total), !!sd && sd.total != null], ["#bBuf", numIn(pn.bufPct), !!sd && sd.buffer != null]]) { const el = $(sel); el.disabled = !canWrite || fromS; el.title = fromS ? "Komt uit de budget-sheet. Pas het daar aan." : ""; if (document.activeElement !== el) el.value = val; }
+    const xs = extrasSum(), expected = sumBy(tasks, expectedOf) + xs, spent = sumBy(tasks, spentOf), planned = sumBy(tasks, plannedOf) + xs, sub = subsTotal(), net = expected - sub, basis = sub > 0 ? net : expected;
     const { total, buffer, avail, bufPct } = pn;
     let cls = "", big, small;
     if (total == null) { big = `${eur(expected)} verwacht tot nu toe`; small = "Vul je totale budget in om te zien of je op schema zit."; }
-    else if (expected <= avail) { cls = "ok"; big = "Op schema"; small = `Nog ${eur(avail - expected)} vrij om te plannen, en de buffer van ${eur(buffer)} is nog onaangeroerd.`; }
-    else if (expected <= total) { cls = "warn"; big = "In de buffer"; small = `${eur(expected - avail)} van de buffer van ${eur(buffer)} is al nodig.`; }
-    else { cls = "hot"; big = `${eur(expected - total)} over budget`; small = "Zelfs met de buffer erbij. Zoek klussen om te schrappen, uit te stellen of goedkoper te laten offreren."; }
+    else if (basis <= avail) { cls = "ok"; big = "Op schema"; small = `Nog ${eur(avail - basis)} vrij om te plannen, en de buffer van ${eur(buffer)} is nog onaangeroerd.`; }
+    else if (basis <= total) { cls = "warn"; big = "In de buffer"; small = `${eur(basis - avail)} van de buffer van ${eur(buffer)} is al nodig.`; }
+    else { cls = "hot"; big = `${eur(basis - total)} over budget`; small = "Zelfs met de buffer erbij. Zoek klussen om te schrappen, uit te stellen of goedkoper te laten offreren."; }
+    if (total != null && sub > 0) small += ` Gerekend na ${eur(sub)} premies. Vooraf betalen jullie ${eur(expected)}; de premies komen later terug.`;
     const s = $("#bcStatus"); s.className = "bc-status " + cls; s.innerHTML = `${esc(big)}<small>${esc(small)}</small>`;
     const max = Math.max(total || 0, expected, spent, 1), pct = (v) => Math.min(100, (v / max) * 100).toFixed(1) + "%";
     $("#bcBar").innerHTML = `<span class="rc-est" style="width:${pct(expected)}"></span><span class="rc-spent" style="width:${pct(spent)}"></span>${total ? `<span class="rc-mark avail" style="left:${pct(avail)}"></span><span class="rc-mark" style="left:calc(${pct(total)} - 1px)"></span>` : ""}`;
@@ -1143,7 +1269,61 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     $("#bcAlloc").innerHTML = total == null ? (R ? `<span>De kamerbudgetten zijn samen <b>${eur(R)}</b>.</span>` : "") :
       R > avail ? `<span class="hot">De kamerbudgetten zijn samen ${eur(R)}: ${eur(R - avail)} meer dan de ${eur(avail)} die er zonder buffer is.</span>` :
       `<span>Kamerbudgetten: <b>${eur(R)}</b> verdeeld over kamers · <b>${eur(avail - R)}</b> nog niet aan een kamer gegeven.</span>`;
+    renderSheetBox();
   }
+  function renderSheetBox(force) {
+    const box = $("#bcSheet"); if (!box || (!force && box.contains(document.activeElement))) return;
+    const m = planMeta(), url = m.sheetCsv || "", editUrl = sheetEditUrl(m.sheetEdit);
+    const open = editUrl ? `<a class="linkbtn" href="${esc(editUrl)}" target="_blank" rel="noopener">Sheet openen ↗</a>` : "";
+    if (sheet.edit || (!url && canWrite && sheet.formOpen)) {
+      box.innerHTML = `<div class="bs-head"><b>Budget-sheet koppelen</b></div>
+        <ol><li>Open de Google Sheet met het budget.</li><li>Bestand → Delen → <b>Publiceren op internet</b>.</li><li>Kies het tabblad <b>Budget</b> en <b>Kommagescheiden waarden (.csv)</b>, klik Publiceren en kopieer de link.</li></ol>
+        <div class="bs-form">
+          <div class="f"><label for="shCsv">Publicatielink (.csv)</label><input id="shCsv" inputmode="url" autocomplete="off" placeholder="https://docs.google.com/spreadsheets/d/e/…/pub?…output=csv" value="${esc(url)}"></div>
+          <div class="f"><label for="shEdit">Link om de sheet te openen (optioneel)</label><input id="shEdit" inputmode="url" autocomplete="off" placeholder="https://docs.google.com/spreadsheets/d/…/edit" value="${esc(m.sheetEdit || "")}"></div>
+          ${sheet.formErr ? `<div class="bs-err">${esc(sheet.formErr)}</div>` : ""}
+          <div class="row"><button class="btn primary" type="button" data-sheet="save">Koppelen</button><button class="btn" type="button" data-sheet="cancel">Annuleren</button>${url ? `<button class="btn danger" type="button" data-sheet="unlink">Ontkoppelen</button>` : ""}</div>
+          <p class="hint" style="margin:0">Iedereen met de publicatielink kan de bedragen lezen. Deel hem dus niet. Hij wordt alleen in jullie afgeschermde lijst bewaard.</p>
+        </div>`;
+      return;
+    }
+    if (!url) {
+      box.innerHTML = `<div class="bs-head"><b>Budget-sheet</b><span class="bs-st">Nog niet gekoppeld. Koppel een Google Sheet en de geplande prijzen komen daaruit.</span></div>${canWrite ? `<div class="bs-acts"><button class="linkbtn" type="button" data-sheet="setup">Google Sheet koppelen</button></div>` : ""}`;
+      return;
+    }
+    const d = sheet.data, when = sheet.at ? new Date(sheet.at).toLocaleTimeString("nl-BE", { hour: "2-digit", minute: "2-digit" }) : "";
+    const st = sheet.err ? `<span class="bs-st hot">Kon de sheet niet lezen: ${esc(sheet.err)}.${d ? " De app toont de laatst gelezen versie." : ""}</span>`
+      : !d ? `<span class="bs-st">Laden…</span>`
+      : `<span class="bs-st">${d.lines.length} regel${d.lines.length === 1 ? "" : "s"} · ${sheet.matched} gekoppeld aan een klus${d.total != null ? " · totaal budget uit de sheet" : ""}${when ? ` · bijgewerkt om ${when}` : ""}</span>`;
+    let html = `<div class="bs-head"><b>Budget-sheet</b>${st}</div>
+      <div class="bs-acts">${open}<button class="linkbtn" type="button" data-sheet="refresh">${sheet.loading ? "Bezig…" : "Nu verversen"}</button>${canWrite ? `<button class="linkbtn" type="button" data-sheet="setup">Link wijzigen</button>` : ""}</div>`;
+    if (sheet.extras.length) {
+      html += `<details class="bs-x" id="bsX"${sheet.xOpen ? " open" : ""}><summary class="bs-st">${sheet.extras.length} regel${sheet.extras.length === 1 ? "" : "s"} zonder klus in de app (${eur(extrasSum())}). Ze tellen mee in het budget.</summary>` +
+        sheet.extras.map((x, i) => `<div class="bs-xi"><span class="nm">${esc(x.post)}</span>${x.roomId !== WHOLE ? `<span class="km">${esc(roomName(x.roomId))}</span>` : x.kamer && normT(x.kamer) !== normT(WHOLE_LABEL) ? `<span class="km">${esc(x.kamer)} (onbekende kamer)</span>` : ""}<span class="money">${eur(x.amount)}</span>${canWrite ? `<button class="linkbtn small" type="button" data-sheet="mk" data-x="${i}">+ Klus</button>` : ""}</div>`).join("") + `</details>`;
+    }
+    box.innerHTML = html;
+  }
+  $("#budgetCard").addEventListener("toggle", (e) => { if (e.target.id === "bsX") sheet.xOpen = e.target.open; }, true);
+  $("#budgetCard").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-sheet]"); if (!b) return;
+    const a = b.dataset.sheet;
+    if (a === "refresh") { if (!sheet.loading) { sheet.at = 0; loadSheet(); } renderSheetBox(true); return; }
+    if (!canWrite) { toast("Je kan deze lijst nu niet aanpassen."); return; }
+    if (a === "setup") { sheet.edit = true; sheet.formOpen = true; sheet.formErr = ""; renderSheetBox(true); const i = $("#shCsv"); if (i) i.focus(); return; }
+    if (a === "cancel") { sheet.edit = false; sheet.formOpen = false; sheet.formErr = ""; b.blur(); renderSheetBox(true); return; }
+    if (a === "unlink") { sheet.edit = false; sheet.formOpen = false; b.blur(); writeRoomMeta(WHOLE, { sheetCsv: "", sheetEdit: "" }); toast("Budget-sheet ontkoppeld."); return; }
+    if (a === "save") {
+      const raw = $("#shCsv").value.trim(), csv = sheetCsvUrl(raw), ed = sheetEditUrl($("#shEdit").value) || (/\/spreadsheets\/d\/(?!e\/)/.test(raw) ? sheetEditUrl(raw) : "");
+      if (!csv) { sheet.formErr = /\/spreadsheets\/d\/(?!e\/)/.test(raw) ? "Dat is de gewone link van de sheet. Gebruik de link die je krijgt via Bestand → Delen → Publiceren op internet (die bevat /d/e/)." : "Dat lijkt geen publicatielink van Google Sheets."; b.blur(); renderSheetBox(true); return; }
+      sheet.edit = false; sheet.formOpen = false; sheet.formErr = ""; b.blur();
+      writeRoomMeta(WHOLE, { sheetCsv: csv, sheetEdit: ed }); toast("Budget-sheet gekoppeld. De prijzen worden geladen…");
+      return;
+    }
+    if (a === "mk") {
+      const x = sheet.extras[Number(b.dataset.x)]; if (!x || !col) return;
+      col.add(newTask("house", x.post, { roomId: x.roomId })); toast(`Klus “${x.post}” gemaakt.`);
+    }
+  });
   $("#budgetCard").addEventListener("change", (e) => {
     const el = e.target; if (el.id !== "bTotal" && el.id !== "bBuf") return;
     let v = parseNum(el.value);
@@ -1185,7 +1365,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     const jobs = tasks.filter((t) => kindOf(t) === "house" && roomIdOf(t) === id);
     const open = jobs.filter((t) => !isDone(t)), done = jobs.length - open.length;
     const urgent = open.filter((t) => (t.priority || 3) === 1).length, blocked = open.filter((t) => blockers(t).length).length;
-    const est = sumBy(jobs, expectedOf), spent = sum(jobs, "actualCost"), hrs =jobs.filter((t) => t.doneBy === "Kilian (personal)").reduce((a, t) => a + (Number(t.hours) || 0), 0);
+    const est = sumBy(jobs, expectedOf) + extrasIn(id), spent = sum(jobs, "actualCost"), hrs =jobs.filter((t) => t.doneBy === "Kilian (personal)").reduce((a, t) => a + (Number(t.hours) || 0), 0);
     const showDone = done && st.house.status === "open";
     $("#rcStats").innerHTML = `<span><b>${open.length}</b> open</span>${urgent ? `<span class="hot">${urgent} dringend</span>` : ""}${blocked ? `<span>${blocked} wacht op iets</span>` : ""}<span><b>${done}</b> gedaan${showDone ? ` <button class="linkbtn small" type="button" id="rcShowDone">tonen</button>` : ""}</span>${hrs ? `<span>${hrs.toLocaleString("nl-BE")} u door Kilian</span>` : ""}`;
     const budget = meta.budget != null && meta.budget !== "" ? Number(meta.budget) : null;
@@ -1261,7 +1441,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
       else toast(`Terug op de lijst: “${t.title}”`, () => patch(id, prev));
       return;
     }
-    if ((f === "estCost" && estDerived(t)) || (f === "actualCost" && actDerived(t))) { el.value = numIn(t[f]); return; }
+    if ((f === "estCost" && (estDerived(t) || sheetEst(t))) || (f === "actualCost" && actDerived(t))) { el.value = amtIn(t[f]); return; }
     let v;
     if (MONEY.includes(f)) { v = parseNum(el.value); el.value = f === "hours" ? numIn(v) : amtIn(v); }
     else if (f === "priority") v = Number(el.value);
@@ -1505,7 +1685,9 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     const ro = canWrite ? "" : " disabled", qs = quotesOf(t), ps = paysOf(t), c = chosenQuote(t), stg = stageOf(t);
     let html = `<h3>Geplande prijs</h3>
       <div class="planhead"><span class="pv">${hasNum(t.estCost) ? eur(t.estCost) : "—"}</span><span class="chip stage-${stg}">${STAGE[stg]}</span></div>`;
-    html += estDerived(t)
+    html += sheetEst(t)
+      ? `<p class="hint" style="margin:0">Uit de budget-sheet (regel “${esc(t._sheet.post)}”). Pas het bedrag daar aan. Kies je hieronder een offerte, dan telt die.</p>`
+      : estDerived(t)
       ? `<p class="hint" style="margin:0">Uit de offerte van ${c.who ? `<b>${esc(c.who)}</b>` : "de gekozen aannemer"}${c.signed ? ", getekend" : ""}. Klik nog eens op “✓ Gekozen” om terug te gaan naar je eigen schatting.</p>`
       : `<div class="f"><label for="pEst">${qs.length ? "Je eigen schatting (€), tot je een offerte kiest" : "Je eigen schatting (€)"}</label><input id="pEst" class="num" inputmode="decimal" data-p="estCost" value="${amtIn(t.estCost)}" placeholder="bv. 1.500"${ro}></div>`;
     html += `<div class="f"><span class="lbl">Offertes${qs.length ? ` (${qs.length})` : ""}</span><div class="qlist">` + qs.map((q, i) => {
@@ -1866,7 +2048,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
     };
     unsubs.push(col.onSnapshot((snap) => {
       tasks = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      byId = new Map(tasks.map((t) => [t.id, t])); loadedT = true;
+      byId = new Map(tasks.map((t) => [t.id, t])); loadedT = true; applySheet();
       setSync(snap.fromCache ? "Offline · wijzigingen worden later gesynchroniseerd" : "Live · gedeeld", !snap.fromCache); render();
     }, onErr));
     unsubs.push(subCol.onSnapshot((snap) => {
@@ -1881,7 +2063,7 @@ import { initializeFirestore, getFirestore, persistentLocalCache, collection, do
 
   // backup & import
   $("#backupBtn").addEventListener("click", () => {
-    const strip = (r) => { const { id, ...rest } = r; return rest; };
+    const strip = (r) => { const { id, _est0, _estS, _sheet, ...rest } = r; if (_estS !== undefined && rest.estCost === _estS) rest.estCost = _est0 ?? null; return rest; };
     const out = { format: "kortrijkstraat-17-backup", version: 1, exportedAt: new Date().toISOString(),
       tasks: Object.fromEntries(tasks.map((t) => [t.id, strip(t)])), subsidies: Object.fromEntries(subs.map((s) => [s.id, strip(s)])), rooms: Object.fromEntries(rooms.map((r) => [r.id, strip(r)])) };
     downloadsNS.save({ filename: `kortrijkstraat-17-backup-${today()}.json`, data: JSON.stringify(out, null, 1) });
